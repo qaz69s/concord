@@ -8,10 +8,19 @@ use tokio::runtime::{EnterGuard, Handle};
 use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
 use tokio_util::task::TaskTracker;
+use tokio_util::task::task_tracker::TaskTrackerToken;
+
+/// Guarantees the parent tracker token drops strictly BEFORE the child scope token on completion,
+/// cancellation, panic, or pre-poll drop (Rust drops struct fields in declaration order).
+struct ScopedTokens {
+    _parent: TaskTrackerToken,
+    _scope: Option<TaskTrackerToken>,
+}
 
 #[derive(Clone, Default)]
 pub struct Tasks {
     tracker: TaskTracker,
+    scope: Option<TaskTracker>,
     stop: CancellationToken,
     handle: Option<Handle>,
 }
@@ -29,6 +38,7 @@ impl Tasks {
     pub fn new(tracker: TaskTracker, stop: CancellationToken, handle: Handle) -> Self {
         Tasks {
             tracker,
+            scope: None,
             stop,
             handle: Some(handle),
         }
@@ -43,8 +53,30 @@ impl Tasks {
     pub fn with_stop(&self, stop: CancellationToken) -> Self {
         Tasks {
             tracker: self.tracker.clone(),
+            scope: self.scope.clone(),
             stop,
             handle: self.handle.clone(),
+        }
+    }
+
+    /// Creates a child `Tasks` watching `stop` whose tasks are tracked by BOTH the parent
+    /// `TaskTracker` and the returned per-scope `TaskTracker`. Every spawned task releases its
+    /// parent tracker token strictly before releasing its child scope token.
+    pub fn child_scope(&self, stop: CancellationToken) -> (Self, TaskTracker) {
+        let scope = TaskTracker::new();
+        let child = Tasks {
+            tracker: self.tracker.clone(),
+            scope: Some(scope.clone()),
+            stop,
+            handle: self.handle.clone(),
+        };
+        (child, scope)
+    }
+
+    fn tokens(&self) -> ScopedTokens {
+        ScopedTokens {
+            _parent: self.tracker.token(),
+            _scope: self.scope.as_ref().map(TaskTracker::token),
         }
     }
 
@@ -62,7 +94,11 @@ impl Tasks {
         R: Send + 'static,
     {
         let handle = self.handle();
-        self.tracker.spawn_blocking_on(work, &handle)
+        let tokens = self.tokens();
+        handle.spawn_blocking(move || {
+            let _tokens = tokens;
+            work()
+        })
     }
 
     /// Runs `task` until it ends or the owner stops. Panics outside a runtime, like
@@ -72,7 +108,12 @@ impl Tasks {
         F: Future<Output = ()> + Send + 'static,
     {
         let handle = self.handle();
-        self.tracker.spawn_on(self.until_stopped(task), &handle)
+        let tokens = self.tokens();
+        let fut = self.until_stopped(task);
+        handle.spawn(async move {
+            let _tokens = tokens;
+            fut.await;
+        })
     }
 
     /// Like `spawn`, for a caller that awaits the output: `None` when the owner stopped first.
@@ -83,10 +124,11 @@ impl Tasks {
     {
         let handle = self.handle();
         let stop = self.stop.clone();
-        self.tracker.spawn_on(
-            async move { stop.run_until_cancelled_owned(task).await },
-            &handle,
-        )
+        let tokens = self.tokens();
+        handle.spawn(async move {
+            let _tokens = tokens;
+            stop.run_until_cancelled_owned(task).await
+        })
     }
 
     /// A teardown nothing waits for, started where there may be no runtime (a `Drop`); without
@@ -98,7 +140,12 @@ impl Tasks {
         let Some(handle) = self.runtime() else {
             return false;
         };
-        self.tracker.spawn_on(self.until_stopped(task), &handle);
+        let tokens = self.tokens();
+        let fut = self.until_stopped(task);
+        handle.spawn(async move {
+            let _tokens = tokens;
+            fut.await;
+        });
         true
     }
 
@@ -112,8 +159,61 @@ impl Tasks {
         let Some(handle) = self.runtime() else {
             return false;
         };
-        self.tracker.spawn_on(task, &handle);
+        let tokens = self.tokens();
+        handle.spawn(async move {
+            let _tokens = tokens;
+            task.await;
+        });
         true
+    }
+
+    /// Spawns a task on this runtime handle without registering it on `self.tracker`, for
+    /// lifecycle switches already serialized by an external guard (such as `InitGuard`).
+    pub fn spawn_independent<F>(&self, task: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.handle().spawn(task)
+    }
+
+    /// Runs blocking work on this runtime's blocking pool without registering it on `self.tracker`,
+    /// for lifecycle switches already serialized by an external guard (such as `InitGuard`).
+    pub fn spawn_blocking_independent<F, R>(&self, work: F) -> JoinHandle<R>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        self.handle().spawn_blocking(work)
+    }
+
+    /// Returns whether the calling thread is currently running on a `current_thread` Tokio runtime.
+    pub fn is_current_thread() -> bool {
+        Handle::try_current().is_ok_and(|handle| {
+            handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread
+        })
+    }
+
+    /// Runs `future` to completion synchronously on this handle's runtime: directly via
+    /// `Handle::block_on` off a worker, or via `block_in_place` on a multi-thread worker.
+    /// Panics on a `current_thread` runtime; callers must check [`Self::is_current_thread`] and
+    /// direct callers to async entry points instead.
+    pub fn block_on<F>(&self, future: F) -> F::Output
+    where
+        F: Future + Send,
+        F::Output: Send,
+    {
+        match Handle::try_current() {
+            Err(_) => self.handle().block_on(future),
+            Ok(current)
+                if current.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+            {
+                tokio::task::block_in_place(|| self.handle().block_on(future))
+            }
+            Ok(_) => panic!(
+                "Tasks::block_on cannot run on a current_thread runtime; use an async entry point"
+            ),
+        }
     }
 
     pub fn stopped(&self) -> WaitForCancellationFuture<'_> {

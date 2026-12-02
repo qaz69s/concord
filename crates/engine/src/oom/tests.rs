@@ -381,6 +381,20 @@ impl EngineFixture {
         Self { dir, engine }
     }
 
+    async fn new_async() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(EngineConfig {
+            android: false,
+            platform: Arc::new(concord_platform::NativePlatform::default()) as Arc<dyn Platform>,
+            sink: Arc::new(QuietSink) as Arc<dyn EventSink>,
+        });
+        engine
+            .init_async(dir.path().to_str().unwrap(), 0)
+            .await
+            .unwrap();
+        Self { dir, engine }
+    }
+
     fn write_yaml(&self, yaml: &str) {
         std::fs::write(self.dir.path().join("config.yaml"), yaml).unwrap();
     }
@@ -461,6 +475,7 @@ impl EngineFixture {
             trust: concord_tls::TrustStore::new(&[], Vec::new()),
             tasks: self.engine.own.clone(),
             factory: Arc::new(SpyFactory(resets.clone())),
+            extra_builtins: Vec::new(),
         };
         let spy_outbounds = Outbounds::build(&mut profile, deps).unwrap();
         let compile_env = concord_rules::CompileEnv::new(runtime.geo.clone(), Arc::default());
