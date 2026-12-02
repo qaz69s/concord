@@ -1,0 +1,120 @@
+# Clarity：跟随上游 concord-net/concord 自动编译 Android arm64 的 concord 可执行文件并发布 Release。
+# Clarity 模块 settings.ini 里 CORE_REPO=qaz69s/concord，会从 latest release 下载 concord-android-arm64.gz。
+name: Clarity core (follow upstream)
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'        # 每 6 小时检查一次上游
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 即使上游没有新提交也重新编译
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: clarity-core
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: concord-net/concord
+  UPSTREAM_BRANCH: main
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.c.outputs.build }}
+      sha: ${{ steps.c.outputs.sha }}
+      tag: ${{ steps.c.outputs.tag }}
+    steps:
+      - name: Sync fork main with upstream (best effort)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch=main || true
+
+      - id: c
+        name: Compare upstream HEAD with released builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(git ls-remote "https://github.com/${UPSTREAM}.git" "refs/heads/${UPSTREAM_BRANCH}" | cut -f1)
+          [ -n "$sha" ] || { echo "cannot read upstream"; exit 1; }
+          short=${sha:0:7}
+          tag="concord-$(date -u +%Y%m%d)-${short}"
+          build=true
+          if gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName -q '.[].tagName' | grep -q -- "-${short}$"; then
+            build=false
+          fi
+          [ "${{ inputs.force }}" = "true" ] && build=true
+          echo "upstream $sha -> build=$build tag=$tag"
+          { echo "sha=$sha"; echo "tag=$tag"; echo "build=$build"; } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - name: Checkout upstream source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.check.outputs.sha }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: clarity-aarch64-linux-android
+
+      - name: Set up the NDK
+        uses: ./.github/actions/android-ndk
+        with:
+          target: aarch64-linux-android
+          clang: aarch64-linux-android
+          abi: arm64-v8a
+
+      - name: Install CA certificates
+        uses: ./.github/actions/ca-bundle
+
+      - name: Build concord (bins/desktop) for aarch64-linux-android
+        env:
+          CFLAGS: -DNDEBUG
+          CXXFLAGS: -DNDEBUG
+        run: cargo build --release --locked --target aarch64-linux-android -p concord-desktop
+
+      - name: Package
+        run: |
+          bin=target/aarch64-linux-android/release/concord
+          "$ANDROID_NDK_ROOT"/toolchains/llvm/prebuilt/*/bin/llvm-strip "$bin" || true
+          file "$bin"
+          mkdir -p dist
+          gzip -9 -c "$bin" > dist/concord-android-arm64.gz
+          (cd dist && sha256sum concord-android-arm64.gz > concord-android-arm64.gz.sha256)
+          ls -la dist
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.check.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ needs.check.outputs.tag }}
+          make_latest: true
+          body: |
+            Android arm64 build of upstream [${{ env.UPSTREAM }}@${{ needs.check.outputs.sha }}](https://github.com/${{ env.UPSTREAM }}/commit/${{ needs.check.outputs.sha }}), for Clarity.
+          files: |
+            dist/concord-android-arm64.gz
+            dist/concord-android-arm64.gz.sha256
+
+      - name: Keep only the 5 newest builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName -q '.[].tagName' \
+            | grep '^concord-' | tail -n +6 | while read -r t; do
+              gh release delete "$t" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+            done
