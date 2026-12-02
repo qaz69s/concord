@@ -79,6 +79,9 @@ jobs:
               tc=$(sed -n "s/^channel *= *\"\(.*\)\"/\1/p" rust-toolchain.toml)
               rustup toolchain install "$tc" --profile minimal
               rustup target add --toolchain "$tc" aarch64-unknown-linux-musl
+              sr=$(aarch64-unknown-linux-musl-gcc -print-sysroot)
+              export BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_musl="--target=aarch64-unknown-linux-musl --sysroot=$sr -I$sr/include -I$sr/usr/include"
+              echo "musl sysroot: $sr"
               cargo build --release --locked --target aarch64-unknown-linux-musl -p concord-desktop --features jemalloc
               aarch64-unknown-linux-musl-strip target/aarch64-unknown-linux-musl/release/concord || true'
 
