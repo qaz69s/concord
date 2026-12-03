@@ -108,6 +108,17 @@ impl TailscaleSpec {
     pub(crate) fn disarm_stage(&self) {
         self.token.guard.disarm();
     }
+
+    /// Updates `exit_node` in place and recomputes `NodeIdentity` so a subsequent `config.apply`
+    /// carrying the persisted exit-node change reuses the running node without rebuilding it.
+    pub(crate) fn update_exit_node(&mut self, exit_node: &str) {
+        self.token.config.exit_node = exit_node.to_string();
+        self.token.identity = NodeIdentity::new(
+            &self.token.config,
+            &self.token.canonical_dir,
+            &self.token.custom_root_cas,
+        );
+    }
 }
 
 /// Target state submitted to `Mesh::reconcile`.
@@ -125,7 +136,27 @@ pub enum ReconcileGoal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReconcileOutcome {
     Applied,
+    /// The candidate is current but its slot refused the transition; `StartCurrent` retries it.
+    AppliedWithFault(&'static str),
     StaleCandidate,
+}
+
+/// What an admitted plan did. The plan holds the commit right, so its goal is never stale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Committed {
+    Applied,
+    /// The goal is in force but its slot refused the transition; `Mesh::error` reports why
+    /// until a later start clears it.
+    AppliedWithFault(&'static str),
+}
+
+impl From<Committed> for ReconcileOutcome {
+    fn from(committed: Committed) -> Self {
+        match committed {
+            Committed::Applied => ReconcileOutcome::Applied,
+            Committed::AppliedWithFault(reason) => ReconcileOutcome::AppliedWithFault(reason),
+        }
+    }
 }
 
 pub(crate) struct StartTask {

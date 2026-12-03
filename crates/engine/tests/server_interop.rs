@@ -1132,7 +1132,7 @@ async fn start_concord(
     engine.init(home.to_str().unwrap(), 0).unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -1644,7 +1644,7 @@ async fn snell_random_probe_matches_mihomo() {
     engine.init(home.path().to_str().unwrap(), 0).unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -1816,7 +1816,7 @@ async fn mihomo_hysteria2_uses_concord_realm_server() {
     engine.init(home.path().to_str().unwrap(), 0).unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -1957,7 +1957,7 @@ async fn mihomo_client_reaches_concord_hysteria2_via_realm() {
     engine.init(home.path().to_str().unwrap(), 0).unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -2185,7 +2185,7 @@ async fn concord_hysteria2_registers_with_mihomo_realm_and_handles_409() {
         .unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -2408,7 +2408,7 @@ async fn mieru_tcp_probe_matches_mihomo() {
     engine.init(home.path().to_str().unwrap(), 0).unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -2523,7 +2523,7 @@ async fn vless_decryption_negative_and_restart_recovery() {
         engine.init(home.path().to_str().unwrap(), 0).unwrap();
         engine
             .setup(SetupRequest {
-                base: None,
+                source: concord_engine::ProfileSource::Working,
                 selected: BTreeMap::new(),
                 options: CoreOptions::default(),
             })
@@ -2793,7 +2793,7 @@ async fn vless_decryption_failure_probe_matches_mihomo() {
     engine.init(home.path().to_str().unwrap(), 0).unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -3158,7 +3158,7 @@ async fn xhttp_http_probe_matches_mihomo() {
     engine.init(home.path().to_str().unwrap(), 0).unwrap();
     engine
         .setup(SetupRequest {
-            base: None,
+            source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
         })
@@ -3231,7 +3231,6 @@ async fn xhttp_http_probe_matches_mihomo() {
             "GET /xh/sess1 HTTP/1.1\r\nHost: probe.test\r\nReferer: https://probe.test/xh/?x_padding=XXX\r\nConnection: close\r\n\r\n".into(),
             &[
                 "access-control-allow-origin",
-                "x-padding",
                 "content-type",
                 "x-content-type-options",
                 "date",
@@ -3242,7 +3241,6 @@ async fn xhttp_http_probe_matches_mihomo() {
             format!("POST /xh/ HTTP/1.1\r\nHost: probe.test\r\nReferer: https://probe.test/xh/?x_padding={pad}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
             &[
                 "access-control-allow-origin",
-                "x-padding",
                 "content-type",
                 "x-content-type-options",
                 "date",
@@ -3253,7 +3251,6 @@ async fn xhttp_http_probe_matches_mihomo() {
             format!("POST /xh/sess1/0 HTTP/1.1\r\nHost: probe.test\r\nReferer: https://probe.test/xh/?x_padding={pad}\r\nContent-Length: 32\r\nConnection: close\r\n\r\n0123456789abcdef0123456789abcdef"),
             &[
                 "access-control-allow-origin",
-                "x-padding",
                 "content-type",
                 "x-content-type-options",
                 "date",
@@ -3286,6 +3283,12 @@ async fn xhttp_http_probe_matches_mihomo() {
             "probe {name}: Concord status {c_st} != mihomo {m_st}\n{}",
             mihomo.log()
         );
+        if c_st >= 400 {
+            assert!(
+                !c_hdrs.contains_key("x-padding"),
+                "probe {name}: padded rejection"
+            );
+        }
         for &h in check_headers {
             if h == "x-padding" {
                 let cl = c_hdrs.get(h).map_or(0, String::len);

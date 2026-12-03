@@ -13,6 +13,8 @@ use concord_common::{EventSink, Initiator};
 use hickory_proto::op::{Message, Query};
 use hickory_proto::rr::{Name, RecordType};
 
+use crate::client::Client;
+use crate::dialer::Cx;
 use crate::msg;
 use crate::resolver::{Group, GroupParts};
 use crate::trie::{DomainSet, DomainTrie};
@@ -92,12 +94,26 @@ fn answer(name: &Name) -> Message {
     resp
 }
 
+struct FixedAnswer(Message);
+
+#[async_trait::async_trait]
+impl Client for FixedAnswer {
+    async fn exchange(&self, _: &Message, _: Cx) -> std::io::Result<Message> {
+        Ok(self.0.clone())
+    }
+
+    fn address(&self) -> String {
+        "upstream".to_owned()
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_cache_hit_reads_the_shared_message() {
+    let name = Name::from_ascii("Cache.Example.com.").unwrap();
     let events: Arc<dyn EventSink> = Arc::new(Quiet);
     let group = Group::new(
         GroupParts {
-            main: Vec::new(),
+            main: vec![Arc::new(FixedAnswer(answer(&name)))],
             fallback: Vec::new(),
             fallback_domain: Vec::new(),
             fallback_ip: Vec::new(),
@@ -106,15 +122,13 @@ async fn a_cache_hit_reads_the_shared_message() {
             cache_algorithm: Default::default(),
             cache_size: 16,
             ipv6_timeout: Duration::ZERO,
-            tasks: Default::default(),
+            tasks: concord_common::Tasks::current(Default::default(), Default::default()),
         },
         events,
     );
-    let name = Name::from_ascii("Cache.Example.com.").unwrap();
     let mut req = Message::query();
-    req.add_query(Query::query(name.clone(), RecordType::A));
-    let query = req.queries.first().unwrap().clone();
-    group.store_at(&query, &answer(&name), "upstream", group.epoch());
+    req.add_query(Query::query(name, RecordType::A));
+    group.exchange(&req, Initiator::Other).await.unwrap();
 
     let hit = group.exchange_with(&req, Initiator::Other, msg::answer_ips);
     start();

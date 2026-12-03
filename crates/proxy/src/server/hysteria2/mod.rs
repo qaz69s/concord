@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -32,8 +33,8 @@ use self::dispatch::{Dispatched, ForH3, Route, route};
 use self::masquerade::{H3Stream, Masquerade};
 use self::realm::RealmConfig;
 use super::certs::ServerCerts;
-use super::mux::{Mux, MuxServe};
-use super::packets::{IdleSession, UdpSender};
+use super::mux::Mux;
+use super::packets::{IdleSession, IdleTimer, UdpSender};
 use super::quic::{self, BoundSocket, QuicServer};
 use super::{ServerEnv, ServerError, TlsSetup, bounded, flows, packets, user};
 use crate::hysteria2::udp::{HEADROOM, Sender};
@@ -64,7 +65,6 @@ pub(super) struct Hysteria2 {
     obfs: ObfsSpec,
     realm: Option<Arc<RealmConfig>>,
     socket_key: u64,
-    mux: Arc<MuxServe>,
     masquerade: Masquerade,
     _certs: ServerCerts,
 }
@@ -132,7 +132,6 @@ impl Hysteria2 {
             obfs,
             realm,
             socket_key: key.finish(),
-            mux: MuxServe::new(&server.mux),
             masquerade: Masquerade::new(server.masquerade.as_ref(), env.home)?,
             _certs: tls.certs,
         })
@@ -425,7 +424,7 @@ impl Conn {
             inbound,
             self.peer,
             &self.cx,
-            &Mux::new(&self.server.mux),
+            &Mux::None,
         );
     }
 
@@ -457,10 +456,12 @@ impl Conn {
     fn relay(self: &Arc<Self>, message: UdpMessage, user: &Option<Arc<str>>) {
         let id = message.session;
         if let Some((_, inbox)) = self.sessions.register(|_| Some(id)) {
-            let session = Arc::new(IdleSession::new(
-                Sender::new(id, self.conn.clone(), self.server.udp_mtu),
-                inbox,
-            ));
+            let session = Arc::new(IdleSession::new(inbox, |idle| {
+                TimedSender(
+                    Sender::new(id, self.conn.clone(), self.server.udp_mtu),
+                    idle,
+                )
+            }));
             let inbound = self
                 .cx
                 .inbound(InboundKind::Hysteria2, self.peer.local, user.clone());
@@ -476,9 +477,20 @@ impl Conn {
     }
 }
 
-impl UdpSender for Sender {
-    fn send(&self, pkt: &mut PacketBuf, dst: &Address) -> io::Result<()> {
-        Sender::send(self, pkt, dst)
+pub(super) struct TimedSender(pub(super) Sender, pub(super) IdleTimer);
+
+impl UdpSender for TimedSender {
+    fn poll_send(
+        &self,
+        _cx: &mut Context<'_>,
+        pkt: &mut PacketBuf,
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
+        let res = Sender::send(&self.0, pkt, dst);
+        if res.is_ok() {
+            self.1.touch();
+        }
+        Poll::Ready(res)
     }
 
     fn headroom(&self) -> usize {

@@ -29,7 +29,7 @@ use self::crypto::{JlsQuicHandshakeData, JlsQuicShared};
 use self::forwarder::{JlsForwarder, UpstreamTarget};
 use self::socket::JlsUdpSocket;
 use super::certs::jls_p256;
-use super::mux::{Mux, MuxServe};
+use super::mux::Mux;
 use super::quic::{self, BoundSocket, QuicServer};
 use super::{ServerError, bounded, flows, packets};
 use crate::addr_codec::SOCKS;
@@ -63,7 +63,6 @@ pub(super) struct ShadowQuic {
     mtu_discovery: bool,
     cwnd: u32,
     bbr_profile: String,
-    mux: Arc<MuxServe>,
 }
 
 impl ShadowQuic {
@@ -122,7 +121,6 @@ impl ShadowQuic {
                 server.cwnd
             },
             bbr_profile: server.bbr_profile.clone(),
-            mux: MuxServe::new(&server.mux),
         })
     }
 
@@ -138,8 +136,9 @@ impl ShadowQuic {
         &self,
         fwd: &Arc<JlsForwarder>,
         congestion: Option<Arc<dyn ControllerFactory + Send + Sync>>,
+        peer: Option<std::net::SocketAddr>,
     ) -> quinn::ServerConfig {
-        let crypto = Arc::new(self.shared_crypto.bind(fwd.clone()));
+        let crypto = Arc::new(self.shared_crypto.bind(fwd.clone(), peer));
         let mut config = quinn::ServerConfig::with_crypto(crypto);
         config.transport_config(
             Transport {
@@ -217,7 +216,7 @@ impl QuicServer for ShadowQuic {
     }
 
     fn server_config(&self, fwd: &Arc<JlsForwarder>) -> quinn::ServerConfig {
-        self.connection_config(fwd, None)
+        self.connection_config(fwd, None, None)
     }
 
     fn connection(
@@ -229,7 +228,11 @@ impl QuicServer for ShadowQuic {
     ) -> ServeFuture {
         Box::pin(async move {
             let controllers = SwitchFactory::new(self.initial_controller());
-            let config = Arc::new(self.connection_config(&fwd, Some(controllers.clone())));
+            let config = Arc::new(self.connection_config(
+                &fwd,
+                Some(controllers.clone()),
+                Some(incoming.remote_address()),
+            ));
             let Ok(connecting) = incoming.accept_with(config) else {
                 return;
             };
@@ -305,8 +308,14 @@ impl Conn {
                 let inbound =
                     self.cx
                         .inbound(InboundKind::ShadowQuic, self.peer.local, self.user.clone());
-                let mux = Mux::new(&self.server.mux);
-                flows::tcp(Box::new(stream), target, inbound, self.peer, &self.cx, &mux);
+                flows::tcp(
+                    Box::new(stream),
+                    target,
+                    inbound,
+                    self.peer,
+                    &self.cx,
+                    &Mux::None,
+                );
             }
             ASSOCIATE_DATAGRAM | ASSOCIATE_STREAM => {
                 let Some(_) = bounded(async { SOCKS.read(&mut recv).await.ok() }).await else {

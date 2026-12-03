@@ -111,7 +111,7 @@ impl UdpNat {
         if let SessionOwner::Assoc(weak) = &session.owner {
             assoc::drop_assoc_session(weak, session, flows);
             session.inner.close();
-            session.reply.load().session_ended();
+            session.reply.session_ended();
             return;
         }
         for (id, weak) in flows {
@@ -124,7 +124,7 @@ impl UdpNat {
                 .is_some_and(|current| std::ptr::eq(Arc::as_ptr(current), session))
         });
         session.inner.close();
-        session.reply.load().session_ended();
+        session.reply.session_ended();
     }
 
     pub(super) fn get_or_create_flow(
@@ -465,7 +465,7 @@ pub(super) fn bind_flow_to_session(
 }
 
 pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Result<()> {
-    let live = inner.live();
+    let live = init.runtime.live();
     let decision = route(&mut init.state, &init.runtime, &live, Touch::Yes)
         .await
         .inspect_err(|err| {

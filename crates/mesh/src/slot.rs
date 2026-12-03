@@ -7,7 +7,7 @@ use arc_swap::ArcSwap;
 #[cfg(test)]
 use concord_common::sync::lock;
 use concord_common::{DialEnv, SockOpts, Tasks};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::launch::{Attempt, Launch};
@@ -76,6 +76,7 @@ impl SlotState {
             authority: self.authority.clone(),
             waiting_guarded,
             is_needs_login,
+            status: self.phase.view_status(),
             snapshot,
             remembered_suffixes: self.tailnet.store().snapshot_arc(),
         }
@@ -316,6 +317,17 @@ impl SlotState {
             return (Some(attempt.clone()), false);
         }
         (None, false)
+    }
+
+    /// Rule M2: a commit the slot refused while closing toward `Stopped` leaves it `Failed`
+    /// with that refusal once the close finishes; any other end of the close stands.
+    pub(crate) fn fail_after_close(&mut self, why: &'static str) {
+        if let SlotPhase::Closing { target, reason, .. } = &mut self.phase
+            && *target == ClosingTarget::Stopped
+        {
+            *target = ClosingTarget::Failed;
+            *reason = Some(ExitReason::Refused(why));
+        }
     }
 
     /// Step 3 of teardown (under slot lock, idempotent): publishes final phase and `kept`
@@ -596,8 +608,10 @@ impl SlotState {
         if let Some(claims) = self.phase.claims_mut() {
             *claims = next;
         }
+        let snapshot = self.tailnet.snapshot();
+        self.phase.follow_login(&snapshot.digest);
         let old_auth = self.maybe_confirm();
-        let effect = if old_auth.is_some() || self.tailnet.snapshot().digest.state == "NeedsLogin" {
+        let effect = if old_auth.is_some() || snapshot.digest.state == "NeedsLogin" {
             SlotEffect::RepublishAndNotify
         } else {
             SlotEffect::Republish
@@ -758,6 +772,8 @@ struct SlotInner {
     store: Arc<crate::remembered::SuffixStore>,
     notify: Notify,
     events: watch::Sender<u64>,
+    traffic: ArcSwap<(u64, Vec<crate::control::Traffic>)>,
+    traffic_sampling: Arc<Semaphore>,
     tasks: Tasks,
     #[cfg(feature = "test-support")]
     receipts: DirReceipts,
@@ -775,7 +791,7 @@ struct SlotInner {
 
 #[path = "slot_access.rs"]
 mod access;
-pub(crate) use access::TunnelGenErr;
+pub(crate) use access::{SlotDeferred, TunnelGenErr};
 
 #[cfg(test)]
 #[path = "slot_tests.rs"]

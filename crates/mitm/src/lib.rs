@@ -1,4 +1,5 @@
 mod body;
+mod body_pool;
 mod ca;
 mod capture;
 mod capture_body;
@@ -57,7 +58,7 @@ pub use cron::{LocalClock, UtcClock};
 pub use engine::MitmEngine;
 pub use facade::{
     CommitOutcome, FilePinOwner, Mitm, MitmEnv, PrepareError, PrepareTarget, PreparedMitm,
-    SnapshotPin, StaleBase,
+    SnapshotPin,
 };
 pub use limits::{
     LimitError, Limits, PRESSURE_NO_BODIES, PRESSURE_NO_SCRIPTS, PRESSURE_NONE, PRESSURE_RELAY,

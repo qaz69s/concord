@@ -147,8 +147,8 @@ pub struct TestSlotClaims {
 
 impl TestSlotClaims {
     pub fn new() -> Self {
-        let tasks = Tasks::default();
-        let slot = TailnetSlot::for_mesh(
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let slot = TailnetSlot::for_test(
             Arc::new(Tailnet::ephemeral()),
             std::path::PathBuf::new(),
             DirReceipts::default(),

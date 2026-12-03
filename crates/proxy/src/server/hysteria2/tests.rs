@@ -4,7 +4,7 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use concord_common::serve::{ReloadOutcome, UdpEndpointService};
-use concord_common::{ClockOffset, PacketSession, Tasks};
+use concord_common::{ClockOffset, PacketSession};
 use concord_platform::HomeDir;
 use indexmap::IndexMap;
 
@@ -23,7 +23,7 @@ fn home() -> Arc<HomeDir> {
 }
 
 fn new_server(cfg: &Hysteria2Server, home: &Arc<HomeDir>) -> Hysteria2 {
-    let tasks = Tasks::default();
+    let tasks = crate::testing::test_tasks();
     let keep = Keep::Named("hy2-test".into());
     let carried = Carried::default();
     let clock = Arc::new(ClockOffset::default());
@@ -202,7 +202,9 @@ async fn an_idle_udp_session_ends_and_frees_its_id() {
     let sessions = Sessions::<String>::default();
     let (_, inbox) = sessions.register(|_| Some(7)).unwrap();
     tokio::time::pause();
-    let session = IdleSession::new(Sender::new(7, conn, DEFAULT_UDP_MTU), inbox);
+    let session = IdleSession::new(inbox, |idle| {
+        TimedSender(Sender::new(7, conn, DEFAULT_UDP_MTU), idle)
+    });
     let start = tokio::time::Instant::now();
     let mut buf = PacketBuf::take();
     let ended = std::future::poll_fn(|cx| session.poll_recv(cx, &mut buf)).await;
@@ -308,7 +310,7 @@ impl quinn::AsyncUdpSocket for ObservingSocket {
 )]
 #[tokio::test]
 async fn client_port_hopping_rotates_source_port_across_two_hops() {
-    use concord_common::{DialCx, Initiator, Tasks};
+    use concord_common::{DialCx, Initiator};
     use concord_config::{Capabilities, ProxyParse, parse_proxy};
     use quinn::Runtime;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -337,7 +339,7 @@ async fn client_port_hopping_rotates_source_port_across_two_hops() {
         inner: quinn::TokioRuntime.wrap_udp_socket(raw_udp).unwrap(),
         seen_ports: seen_ports.clone(),
     });
-    let tasks = Tasks::default();
+    let tasks = crate::testing::test_tasks();
     let endpoint = quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
         Some(service.server_config(&())),
@@ -385,7 +387,10 @@ async fn client_port_hopping_rotates_source_port_across_two_hops() {
     };
     let outbound = crate::build_outbound(
         &def,
-        &BuildCtx::new(concord_tls::TrustStore::new(b"", Vec::new())),
+        &BuildCtx::new(
+            concord_tls::TrustStore::new(b"", Vec::new()),
+            crate::testing::test_tasks(),
+        ),
     )
     .unwrap();
 
@@ -442,7 +447,6 @@ async fn client_port_hopping_rotates_source_port_across_two_hops() {
 async fn ipv6_client_port_migration_keeps_negotiated_brutal_and_bbr() {
     use std::net::Ipv6Addr;
 
-    use concord_common::Tasks;
     use quinn::Runtime;
 
     use super::super::quic_testing::Flows;
@@ -451,7 +455,7 @@ async fn ipv6_client_port_migration_keeps_negotiated_brutal_and_bbr() {
         let service = Arc::new(new_server(&config(&[("alice", "secret")]), &home()));
         let raw_udp = std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
         let server_addr = raw_udp.local_addr().unwrap();
-        let tasks = Tasks::default();
+        let tasks = crate::testing::test_tasks();
         let endpoint = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
             Some(service.server_config(&())),
@@ -645,7 +649,6 @@ impl quinn::AsyncUdpSocket for NatIpSocket {
 async fn ipv4_client_ip_change_keeps_negotiated_brutal_and_bbr() {
     use std::net::{IpAddr, Ipv4Addr};
 
-    use concord_common::Tasks;
     use quinn::Runtime;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -677,7 +680,7 @@ async fn ipv4_client_ip_change_keeps_negotiated_brutal_and_bbr() {
             inner: quinn::TokioRuntime.wrap_udp_socket(raw_udp).unwrap(),
             peer_ip: peer_ip.clone(),
         });
-        let tasks = Tasks::default();
+        let tasks = crate::testing::test_tasks();
         let endpoint = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
             Some(service.server_config(&())),
@@ -880,7 +883,7 @@ fn gecko_rejects_invalid_packet_size_range() {
         let home = home();
         let kept = Carried::default();
         let keep = Keep::Named(Arc::from("test"));
-        let tasks = Tasks::default();
+        let tasks = crate::testing::test_tasks();
         let clock = Arc::new(concord_common::ClockOffset::default());
         let env = ServerEnv {
             home: &home,
@@ -897,4 +900,50 @@ fn gecko_rejects_invalid_packet_size_range() {
             .expect("invalid gecko range must fail");
         assert!(err.to_string().contains("gecko"), "{err}");
     }
+}
+
+#[tokio::test]
+async fn hysteria2_rejects_sing_mux_and_uot_over_real_endpoint() {
+    let running = Running::start(server(&[("alice", "pw")]));
+    let conn = running.connect(b"h3").await;
+    let mut reqs = h3(&conn).await;
+    assert_eq!(authenticate(&mut reqs, "pw").await, AUTH_OK);
+
+    let udp_dst = Address::Socket("1.1.1.1:53".parse().unwrap());
+    let mut uot_v2 = vec![1u8];
+    crate::addr_codec::SOCKS
+        .write(&udp_dst, &mut uot_v2)
+        .unwrap();
+    uot_v2.extend_from_slice(&[0, 2, b'v', b'2']);
+    let mut uot_legacy = Vec::new();
+    crate::addr_codec::UOT
+        .write(&udp_dst, &mut uot_legacy)
+        .unwrap();
+    uot_legacy.extend_from_slice(&[0, 2, b'v', b'1']);
+
+    for (target, probe) in [
+        ("sp.mux.sing-box.arpa:444", &[0u8, 0][..]),
+        ("v1.mux.cool:0", b"no"),
+        ("sp.v2.udp-over-tcp.arpa:0", &uot_v2),
+        ("sp.udp-over-tcp.arpa:0", &uot_legacy),
+    ] {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let mut wire = tcp_request(target);
+        wire.extend_from_slice(probe);
+        send.write_all(&wire).await.unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(2), recv.read_to_end(128))
+            .await
+            .expect("rejected stream did not close");
+        if let Ok(bytes) = res {
+            assert!(bytes.is_empty(), "rejected {target} sent {bytes:?}");
+        }
+    }
+    // Normal TCP dispatches; zero reserved TCP or UoT datagrams leaked.
+    let _ = requests_tcp(&conn).await;
+    let opened = running.flows.wait_for(1).await;
+    assert_eq!(
+        opened,
+        [(Address::new("1.2.3.4", 80), Some(Arc::from("alice")))]
+    );
+    assert!(running.flows.udp_users().is_empty());
 }

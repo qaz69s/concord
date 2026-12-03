@@ -88,7 +88,7 @@ async fn server(client_public: PublicKey) -> Server {
             mtu: 1408,
             gso: false,
         },
-        &Default::default(),
+        &crate::testing::test_tasks(),
     );
     wired.stack.serve_tcp_echo(7);
     wired.stack.serve_udp(7001, |data| Some(data.to_vec()));
@@ -117,7 +117,7 @@ fn client(port: u16, public: &PublicKey, extra: Value) -> Arc<WireGuard> {
 }
 
 fn client_at(host: &str, port: u16, public: &PublicKey, extra: Value) -> Arc<WireGuard> {
-    client_with(host, port, public, extra, Default::default())
+    client_with(host, port, public, extra, crate::testing::test_tasks())
 }
 
 fn client_with(
@@ -387,13 +387,15 @@ async fn a_tunnel_made_across_a_reset_is_not_kept() {
     echo(&*outbound, target, 16).await;
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn an_idle_tunnel_is_dropped_and_comes_back_on_demand() {
     let (_server, outbound) = setup(json!({})).await;
     let target = Address::new(&SERVER_TUNNEL_IP.to_string(), 7);
     echo(&*outbound, target.clone(), 16).await;
     assert!(outbound.shared.current().is_some());
+    tokio::time::pause();
     tokio::time::sleep(Duration::from_secs(200)).await;
+    tokio::time::resume();
     assert!(outbound.shared.current().is_none());
     echo(&*outbound, target, 16).await;
     assert!(outbound.shared.current().is_some());

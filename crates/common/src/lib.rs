@@ -17,6 +17,8 @@ mod timing;
 pub mod tls_wire;
 
 #[cfg(feature = "io")]
+pub mod addr_codec;
+#[cfg(feature = "io")]
 pub mod conn;
 #[cfg(feature = "io")]
 pub mod dns_relay;
@@ -99,7 +101,7 @@ pub use outbound::{
 pub use owned_tcp::{OwnedTcp, TcpRead};
 #[cfg(feature = "io")]
 pub use packet::{
-    Datagram, PacketBuf, PacketSession, RecvBatch, UdpPayload, recv_packet, send_packet,
+    Datagram, PacketBuf, PacketSession, RecvBatch, SendFuture, UdpPayload, recv_packet, send_packet,
 };
 #[cfg(feature = "io")]
 pub use stream::{

@@ -12,8 +12,7 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 
 use async_trait::async_trait;
 use concord_common::intercept::{
-    ConnTag, DialFailure, InterceptFlow, Route, RuleLabel, Upstream, UpstreamDialer,
-    UpstreamRequest,
+    ConnTag, DialFailure, InterceptFlow, Route, RuleLabel, UpstreamDialer, UpstreamRequest,
 };
 use concord_mitm::{Mitm, MitmEnv, RawConfig, UtcClock};
 use concord_platform::HomeDir;
@@ -59,10 +58,6 @@ impl UpstreamDialer for NoDial {
         Err(io::Error::other("these tests send no traffic").into())
     }
 
-    async fn dial_routed(&self, _: UpstreamRequest, _: Route) -> Result<Upstream, DialFailure> {
-        Err(io::Error::other("these tests send no traffic").into())
-    }
-
     fn record_closed(
         &self,
         _: &InterceptFlow,
@@ -103,7 +98,7 @@ async fn adding_a_module_and_replacing_it_many_times_keeps_its_memory_bounded() 
         clock: Arc::new(UtcClock),
         runtime: None,
         events: Arc::new(concord_common::NullSink),
-        tasks: concord_common::Tasks::default(),
+        tasks: concord_common::Tasks::current(Default::default(), Default::default()),
         android: false,
     });
     mitm.generate_certificate().unwrap();
@@ -130,7 +125,7 @@ async fn adding_a_module_and_replacing_it_many_times_keeps_its_memory_bounded() 
                 )
                 .await
                 .unwrap();
-            mitm.commit(prepared, tasks).unwrap().all_errors
+            mitm.commit(prepared, tasks).all_errors
         }
     };
     assert!(apply(module("first.example.com")).await.is_empty());

@@ -8,7 +8,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, duplex};
 
 use super::h2mux::client_builder;
 use super::padding::{encode_request, padding_conn, protocol_conn};
-use super::wire::{Kind, client_stream, encode_stream_request, put_address};
+use super::wire::{MuxStreamKind, client_stream, encode_stream_request, put_address};
 use super::{MuxDialFn, MuxProtocol, SingMuxClient, SingMuxOptions};
 use crate::http1::invalid;
 
@@ -178,7 +178,12 @@ async fn split_protocol_conn_still_leads_with_the_request() {
 #[tokio::test]
 async fn split_client_stream_reads_after_its_write_half_shuts() {
     let (a, b) = duplex(1 << 16);
-    let stream = client_stream(Box::new(a), Kind::Tcp, &Address::new("1.2.3.4", 80)).unwrap();
+    let stream = client_stream(
+        Box::new(a),
+        MuxStreamKind::Tcp,
+        &Address::new("1.2.3.4", 80),
+    )
+    .unwrap();
     let (mut read, mut write) = (Box::new(stream) as BoxStream).into_split();
     let (mut far_read, mut far_write) = tokio::io::split(b);
     let writer = tokio::spawn(async move {
@@ -201,9 +206,9 @@ async fn split_client_stream_reads_after_its_write_half_shuts() {
 async fn a_read_before_any_write_gets_the_request_out_with_a_zero_length_write() {
     let (a, mut far) = duplex(1 << 16);
     let destination = Address::new("1.2.3.4", 25);
-    let mut stream = client_stream(Box::new(a), Kind::Tcp, &destination).unwrap();
+    let mut stream = client_stream(Box::new(a), MuxStreamKind::Tcp, &destination).unwrap();
     assert_eq!(stream.write(&[]).await.unwrap(), 0);
-    let request = encode_stream_request(Kind::Tcp, &destination).unwrap();
+    let request = encode_stream_request(MuxStreamKind::Tcp, &destination).unwrap();
     let mut wire = vec![0u8; request.len()];
     tokio::time::timeout(Duration::from_secs(5), far.read_exact(&mut wire))
         .await
@@ -226,12 +231,12 @@ async fn a_read_before_any_write_gets_the_request_out_with_a_zero_length_write()
 async fn the_first_write_carries_all_its_data_and_later_writes_pass_through() {
     let (a, mut far) = duplex(1 << 20);
     let destination = Address::new("1.2.3.4", 80);
-    let mut stream = client_stream(Box::new(a), Kind::Tcp, &destination).unwrap();
+    let mut stream = client_stream(Box::new(a), MuxStreamKind::Tcp, &destination).unwrap();
     let first: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
     assert_eq!(stream.write(&first).await.unwrap(), first.len());
     let second = vec![5u8; 100_000];
     assert_eq!(stream.write(&second).await.unwrap(), second.len());
-    let request = encode_stream_request(Kind::Tcp, &destination).unwrap();
+    let request = encode_stream_request(MuxStreamKind::Tcp, &destination).unwrap();
     let mut wire = vec![0u8; request.len() + first.len() + second.len()];
     far.read_exact(&mut wire).await.unwrap();
     let (head, rest) = wire.split_at(request.len());
@@ -274,7 +279,11 @@ async fn a_closed_client_dials_a_new_session_for_the_next_stream() {
         protocol: MuxProtocol::Smux,
         ..SingMuxOptions::default()
     };
-    let client = SingMuxClient::new(options, dial, Default::default());
+    let client = SingMuxClient::new(
+        options,
+        dial,
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    );
     let target = Address::new("1.2.3.4", 80);
     client.connect_tcp(&target).await.unwrap();
     client.reset();
@@ -335,7 +344,11 @@ async fn h2mux_opens_another_session_at_peer_stream_limit() {
         max_streams: 10,
         ..SingMuxOptions::default()
     };
-    let client = SingMuxClient::new(options, dial, Default::default());
+    let client = SingMuxClient::new(
+        options,
+        dial,
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    );
     let target = Address::new("1.2.3.4", 80);
     let mut streams = Vec::new();
     for idx in 0..3u8 {
@@ -387,11 +400,23 @@ async fn h2mux_evicts_a_session_whose_h2_streams_lock_is_poisoned() {
                     };
                     if idx == 0 {
                         if let Some(Ok((_req, mut respond))) = conn.accept().await {
-                            release.notified().await;
-                            let _ = respond.send_response(
+                            let Ok(mut send) = respond.send_response(
                                 http::Response::builder().status(200).body(()).unwrap(),
                                 false,
-                            );
+                            ) else {
+                                return;
+                            };
+                            let _ = send.send_data(bytes::Bytes::from_static(&[0, 7]), false);
+                            let mut released = std::pin::pin!(release.notified());
+                            loop {
+                                tokio::select! {
+                                    () = &mut released => break,
+                                    next = conn.accept() => if next.is_none() {
+                                        return;
+                                    },
+                                }
+                            }
+                            let _ = send.send_data(bytes::Bytes::from_static(&[1]), false);
                             while conn.accept().await.is_some() {}
                         }
                         return;
@@ -424,9 +449,14 @@ async fn h2mux_evicts_a_session_whose_h2_streams_lock_is_poisoned() {
         max_streams: 10,
         ..SingMuxOptions::default()
     };
-    let client = SingMuxClient::new(options, dial, Default::default());
+    let client = SingMuxClient::new(
+        options,
+        dial,
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    );
     let target = Address::new("1.2.3.4", 80);
     let mut first = client.connect_tcp(&target).await.unwrap();
+    first.read_exact(&mut [0u8; 1]).await.unwrap();
     let waker = crate::h2io::tests::panic_waker();
     let mut cx = Context::from_waker(&waker);
     let mut byte = [0u8; 1];
@@ -486,19 +516,17 @@ async fn reset_evicts_synchronously_rejects_stale_inflight_dial_and_keeps_post_r
                     let _ = super::serve_session(
                         Box::new(far),
                         false,
-                        &Default::default(),
-                        &|mut stream| {
-                            tokio::spawn(async move {
-                                let _ = stream.read_u16().await;
-                                let _ = read_address(&mut stream).await;
+                        &concord_common::Tasks::current(Default::default(), Default::default()),
+                        Arc::new(|_, mut stream| {
+                            Box::pin(async move {
                                 let mut buf = [0u8; 64];
                                 while let Ok(n) = stream.read(&mut buf).await {
                                     if n == 0 || stream.write_all(&buf[..n]).await.is_err() {
                                         break;
                                     }
                                 }
-                            });
-                        },
+                            })
+                        }),
                     )
                     .await;
                     closed_peers.fetch_add(1, Ordering::SeqCst);
@@ -513,7 +541,11 @@ async fn reset_evicts_synchronously_rejects_stale_inflight_dial_and_keeps_post_r
         max_streams: 1,
         ..SingMuxOptions::default()
     };
-    let client = SingMuxClient::new(options, dial, Default::default());
+    let client = SingMuxClient::new(
+        options,
+        dial,
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    );
     let target = Address::new("1.2.3.4", 80);
 
     let mut first = client.connect_tcp(&target).await.unwrap();
@@ -611,19 +643,17 @@ async fn reusable_session_offer_uses_single_pool_lock_without_dial_gate() {
                     let _ = super::serve_session(
                         Box::new(far),
                         false,
-                        &Default::default(),
-                        &|mut stream| {
-                            tokio::spawn(async move {
-                                let _ = stream.read_u16().await;
-                                let _ = read_address(&mut stream).await;
+                        &concord_common::Tasks::current(Default::default(), Default::default()),
+                        Arc::new(|_, mut stream| {
+                            Box::pin(async move {
                                 let mut buf = [0u8; 64];
                                 while let Ok(n) = stream.read(&mut buf).await {
                                     if n == 0 || stream.write_all(&buf[..n]).await.is_err() {
                                         break;
                                     }
                                 }
-                            });
-                        },
+                            })
+                        }),
                     )
                     .await;
                 });
@@ -638,7 +668,11 @@ async fn reusable_session_offer_uses_single_pool_lock_without_dial_gate() {
         min_streams: 1,
         ..SingMuxOptions::default()
     };
-    let client = SingMuxClient::new(options, dial, Default::default());
+    let client = SingMuxClient::new(
+        options,
+        dial,
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    );
     let target = Address::new("1.2.3.4", 80);
 
     // First stream dials session #0.
@@ -687,8 +721,8 @@ async fn reusable_session_offer_uses_single_pool_lock_without_dial_gate() {
     drop(second);
 }
 
-#[test]
-fn evicted_closed_session_closes_outside_pool_lock() {
+#[tokio::test]
+async fn evicted_closed_session_closes_outside_pool_lock() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
@@ -729,7 +763,11 @@ fn evicted_closed_session_closes_outside_pool_lock() {
     }
 
     let dial: MuxDialFn = Arc::new(|_| Box::pin(async { Err(io::Error::other("unused")) }));
-    let client = SingMuxClient::new(SingMuxOptions::default(), dial, Default::default());
+    let client = SingMuxClient::new(
+        SingMuxOptions::default(),
+        dial,
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    );
 
     let (entered_tx, entered_rx) = mpsc::channel();
     let (resume_tx, resume_rx) = mpsc::channel();
@@ -818,4 +856,297 @@ fn evicted_closed_session_closes_outside_pool_lock() {
     reset_worker.join().unwrap();
     probe.join().unwrap();
     assert_eq!(live.close_calls.load(Ordering::SeqCst), 1);
+}
+
+struct OneStream(std::sync::Mutex<Option<BoxStream>>);
+
+impl super::MuxSession for OneStream {
+    fn open(&self) -> futures_util::future::BoxFuture<'_, io::Result<BoxStream>> {
+        let stream = lock(&self.0)
+            .take()
+            .ok_or_else(|| io::Error::other("opened twice"));
+        Box::pin(async move { stream })
+    }
+
+    fn streams(&self) -> usize {
+        0
+    }
+
+    fn is_closed(&self) -> bool {
+        false
+    }
+
+    fn close(&self) {}
+}
+
+fn uvarint(mut value: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    while value >= 0x80 {
+        out.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+    out
+}
+
+/// What the peer sends, then the end of what it sends.
+async fn peer_sends(wire: Vec<u8>) -> (BoxStream, tokio::io::DuplexStream) {
+    let (near, mut far) = duplex(1 << 20);
+    far.write_all(&wire).await.unwrap();
+    far.shutdown().await.unwrap();
+    (Box::new(near), far)
+}
+
+async fn stream_error(wire: Vec<u8>) -> io::Error {
+    let (near, _far) = peer_sends([vec![1], wire].concat()).await;
+    let mut stream = client_stream(near, MuxStreamKind::Tcp, &Address::new("1.2.3.4", 80)).unwrap();
+    stream.read(&mut [0u8; 8]).await.unwrap_err()
+}
+
+async fn brutal_error(wire: Vec<u8>) -> io::Error {
+    let (near, _far) = peer_sends([vec![0, 0], wire].concat()).await;
+    let session = OneStream(std::sync::Mutex::new(Some(near)));
+    super::brutal_exchange(&session, 1).await.unwrap_err()
+}
+
+#[tokio::test]
+async fn both_error_messages_take_their_length_as_go_reads_a_uvarint() {
+    let overflow = [vec![0xFF; 9], vec![0x02]].concat();
+    let unterminated = [vec![0x80; 10], vec![0x00]].concat();
+    for wire in [overflow, unterminated] {
+        assert_eq!(
+            stream_error(wire.clone()).await.kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(brutal_error(wire).await.kind(), io::ErrorKind::InvalidData);
+    }
+}
+
+#[tokio::test]
+async fn both_error_messages_must_arrive_whole() {
+    let short = vec![5, b'a', b'b', b'c'];
+    assert_eq!(
+        stream_error(short.clone()).await.kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    assert_eq!(
+        brutal_error(short).await.kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+}
+
+#[tokio::test]
+async fn both_error_messages_keep_at_most_one_sing_buffer_of_text() {
+    let long = 40 * 1024;
+    let wire = [uvarint(long as u64), vec![b'x'; long]].concat();
+    let limit = "remote error: ".len() + super::SING_BUFFER as usize;
+    for err in [stream_error(wire.clone()).await, brutal_error(wire).await] {
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert_eq!(err.to_string().len(), limit);
+    }
+}
+
+struct Admitting(bool);
+
+impl super::MuxSession for Admitting {
+    fn open(&self) -> futures_util::future::BoxFuture<'_, io::Result<BoxStream>> {
+        Box::pin(async { Err(io::Error::other("stub session")) })
+    }
+
+    fn streams(&self) -> usize {
+        0
+    }
+
+    fn is_closed(&self) -> bool {
+        false
+    }
+
+    fn close(&self) {}
+
+    fn can_take_new_request(&self) -> bool {
+        self.0
+    }
+}
+
+#[tokio::test]
+async fn brutal_passes_over_a_session_that_takes_no_more_streams() {
+    use std::sync::Arc;
+
+    use super::PoolPick;
+
+    let dial: MuxDialFn = Arc::new(|_| Box::pin(async { Err(io::Error::other("unused")) }));
+    let options = SingMuxOptions {
+        brutal: Some(super::Brutal {
+            send_bps: 1,
+            receive_bps: 1,
+        }),
+        ..SingMuxOptions::default()
+    };
+    let client = SingMuxClient::new(
+        options,
+        dial,
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    );
+    let draining: Arc<dyn super::MuxSession> = Arc::new(Admitting(false));
+    lock(&client.pool).sessions.push(draining.clone());
+    assert!(matches!(client.try_pick_reusable(), PoolPick::NeedDial(_)));
+    let open: Arc<dyn super::MuxSession> = Arc::new(Admitting(true));
+    lock(&client.pool).sessions.push(open.clone());
+    match client.try_pick_reusable() {
+        PoolPick::Reuse(picked, _) => assert!(Arc::ptr_eq(&picked, &open)),
+        PoolPick::NeedDial(_) => panic!("dialed past a session that takes streams"),
+    }
+}
+
+#[tokio::test]
+async fn a_failed_error_message_read_again_gives_the_same_error() {
+    let overflow = [vec![1, 0xFF], vec![0xFF; 8], vec![0x02], vec![0x80; 4]].concat();
+    let (near, _far) = peer_sends(overflow).await;
+    let mut stream = client_stream(near, MuxStreamKind::Tcp, &Address::new("1.2.3.4", 80)).unwrap();
+    let first = stream.read(&mut [0u8; 8]).await.unwrap_err();
+    let again = stream.read(&mut [0u8; 8]).await.unwrap_err();
+    assert_eq!(first.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        (again.kind(), again.to_string()),
+        (first.kind(), first.to_string())
+    );
+}
+
+/// Reads `wire` with a fresh decoder twice, then what follows it on the stream.
+async fn decode_then_tail(wire: &[u8]) -> (io::Error, io::Error, Vec<u8>) {
+    use super::wire::ErrorMessage;
+
+    let (mut near, mut far) = duplex(1 << 20);
+    far.write_all(wire).await.unwrap();
+    far.write_all(b"tail").await.unwrap();
+    let mut message = ErrorMessage::default();
+    let first = std::future::poll_fn(|cx| message.poll_read(&mut near, cx)).await;
+    let again = std::future::poll_fn(|cx| message.poll_read(&mut near, cx)).await;
+    let mut tail = [0u8; 4];
+    let read = tokio::time::timeout(Duration::from_secs(1), near.read_exact(&mut tail)).await;
+    assert!(matches!(read, Ok(Ok(_))), "{read:?}");
+    (first, again, tail.to_vec())
+}
+
+#[tokio::test]
+async fn an_error_message_reads_exactly_its_own_bytes() {
+    let long = 40 * 1024;
+    let whole = [uvarint(long as u64), vec![b'x'; long]].concat();
+    let overflow = [vec![0xFF; 9], vec![0x02]].concat();
+    for wire in [whole, overflow] {
+        let (first, again, tail) = decode_then_tail(&wire).await;
+        assert_eq!(
+            (again.kind(), again.to_string()),
+            (first.kind(), first.to_string())
+        );
+        assert_eq!(tail, b"tail");
+    }
+}
+
+#[tokio::test]
+async fn both_error_messages_keep_at_most_one_sing_buffer_of_text_that_is_not_utf8() {
+    let long = 40 * 1024;
+    let wire = [uvarint(long as u64), vec![0xFF; long]].concat();
+    let limit = "remote error: ".len() + super::SING_BUFFER as usize;
+    for err in [stream_error(wire.clone()).await, brutal_error(wire).await] {
+        let text = err.to_string();
+        assert!(text.len() <= limit, "{}", text.len());
+        assert!(text.ends_with('\u{FFFD}'));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn both_error_messages_are_read_to_their_end() {
+    let long = 40 * 1024;
+    let message = [uvarint(long as u64), vec![b'x'; long]].concat();
+    for brutal in [false, true] {
+        let head = if brutal { vec![0, 0] } else { vec![1] };
+        let wire = [head, message.clone()].concat();
+        let (near, mut far) = duplex(1024);
+        let writer = tokio::spawn(async move { far.write_all(&wire).await });
+        let near: BoxStream = Box::new(near);
+        let err = if brutal {
+            let session = OneStream(std::sync::Mutex::new(Some(near)));
+            super::brutal_exchange(&session, 1).await.unwrap_err()
+        } else {
+            let mut stream =
+                client_stream(near, MuxStreamKind::Tcp, &Address::new("1.2.3.4", 80)).unwrap();
+            stream.read(&mut [0u8; 8]).await.unwrap_err()
+        };
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        let written = tokio::time::timeout(Duration::from_secs(1), writer).await;
+        assert!(
+            matches!(written, Ok(Ok(Ok(())))),
+            "brutal {brutal}: {written:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_error_message_holds_no_more_than_its_text_while_it_is_read() {
+    use super::wire::ErrorMessage;
+
+    let long = 40 * 1024;
+    let (mut near, mut far) = duplex(1 << 20);
+    far.write_all(&uvarint(long as u64)).await.unwrap();
+    far.write_all(&vec![b'x'; long - 1024]).await.unwrap();
+    let mut message = ErrorMessage::default();
+    let read = std::future::poll_fn(|cx| message.poll_read(&mut near, cx));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), read)
+            .await
+            .is_err()
+    );
+    let ErrorMessage::Body { left, text } = &message else {
+        panic!("not reading the body");
+    };
+    assert_eq!((*left, text.len()), (1024, super::SING_BUFFER as usize));
+}
+
+/// Admits no stream the first time it is asked, and every time after.
+struct AdmitsLater(std::sync::atomic::AtomicBool);
+
+impl super::MuxSession for AdmitsLater {
+    fn open(&self) -> futures_util::future::BoxFuture<'_, io::Result<BoxStream>> {
+        Box::pin(async { Err(io::Error::other("stub session")) })
+    }
+
+    fn streams(&self) -> usize {
+        0
+    }
+
+    fn is_closed(&self) -> bool {
+        false
+    }
+
+    fn close(&self) {}
+
+    fn can_take_new_request(&self) -> bool {
+        self.0.swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[tokio::test]
+async fn brutal_asks_each_session_once_per_pick() {
+    use std::sync::Arc;
+
+    use super::PoolPick;
+
+    let dial: MuxDialFn = Arc::new(|_| Box::pin(async { Err(io::Error::other("unused")) }));
+    let options = SingMuxOptions {
+        brutal: Some(super::Brutal {
+            send_bps: 1,
+            receive_bps: 1,
+        }),
+        ..SingMuxOptions::default()
+    };
+    let client = SingMuxClient::new(
+        options,
+        dial,
+        concord_common::Tasks::current(Default::default(), Default::default()),
+    );
+    let session: Arc<dyn super::MuxSession> =
+        Arc::new(AdmitsLater(std::sync::atomic::AtomicBool::new(false)));
+    lock(&client.pool).sessions.push(session);
+    assert!(matches!(client.try_pick_reusable(), PoolPick::NeedDial(_)));
 }

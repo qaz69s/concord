@@ -701,7 +701,9 @@ impl MeshClaims for StubTailnetDns {
 }
 
 #[expect(clippy::disallowed_methods, reason = "a server outside the core")]
-async fn udp_dns_stub(ip: Ipv4Addr) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+pub(super) async fn udp_dns_stub(
+    ip: Ipv4Addr,
+) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let port = sock.local_addr().unwrap().port();
     let asked = Arc::new(AtomicUsize::new(0));
@@ -788,13 +790,10 @@ async fn exit_node_filtered_split_route_hands_back_to_concord_dns() {
     assert_eq!(concord_asked.load(Ordering::SeqCst), 0);
     assert_eq!(exit_asked.load(Ordering::SeqCst), 0);
 
-    // Trigger real ipnlocal EditPrefs(ExitNodeID) over production FFI cts_control.
+    // Trigger real ipnlocal EditPrefs(ExitNodeID) over production MeshControl::set_exit_node -> FFI cts_control.
     // This runs dnsConfigForNetmap + useWithExitNodeRoutes -> manager.Set -> attachDNSConfigHook
     // -> digestLoop -> CTS_EVENT_NETMAP -> Rust on_event -> Bridge -> Tailnet.
-    engine
-        .shared
-        .mesh
-        .control(r#"{"op":"set_exit_node","exit_node":"exit-node-1"}"#)
+    concord_common::mesh::MeshControl::set_exit_node(&*engine.shared.mesh, "exit-node-1")
         .await
         .unwrap();
 
@@ -917,14 +916,17 @@ async fn udp_query_a(server: std::net::SocketAddr, host: &str) -> Ipv4Addr {
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "reserve an ephemeral localhost UDP port for dns.listen"
+    reason = "reserve an ephemeral localhost UDP+TCP port for dns.listen"
 )]
-fn free_udp_port() -> u16 {
-    std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+fn free_udp_and_tcp_port() -> u16 {
+    for _ in 0..64 {
+        let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = udp.local_addr().unwrap().port();
+        if std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("failed to find a free localhost port for both UDP and TCP");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -935,25 +937,21 @@ async fn live_reload_binds_dns_exchange_dns_listen_and_tailscale_outbound_per_ge
     use std::future::poll_fn;
 
     let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 99)).await;
-    let dns_listen_port = free_udp_port();
-    let dns_listen_addr: std::net::SocketAddr = (Ipv4Addr::LOCALHOST, dns_listen_port).into();
 
     let asked_a = Arc::new(AtomicUsize::new(0));
     let asked_b = Arc::new(AtomicUsize::new(0));
     let packets_a = Arc::new(AtomicUsize::new(0));
     let packets_b = Arc::new(AtomicUsize::new(0));
-    let started_count = Arc::new(AtomicUsize::new(0));
 
     let starter: TestNodeStarter = {
-        let (aa, ab, pa, pb, sc) = (
+        let (aa, ab, pa, pb) = (
             asked_a.clone(),
             asked_b.clone(),
             packets_a.clone(),
             packets_b.clone(),
-            started_count.clone(),
         );
         Arc::new(move |start, tasks, _cancel| {
-            let (aa, ab, pa, pb, sc) = (aa.clone(), ab.clone(), pa.clone(), pb.clone(), sc.clone());
+            let (aa, ab, pa, pb) = (aa.clone(), ab.clone(), pa.clone(), pb.clone());
             Box::pin(async move {
                 let is_b = start.config().contains("ts-b");
                 let (sentinel_ip, peer_ip, asked, packets) = if is_b {
@@ -983,33 +981,71 @@ async fn live_reload_binds_dns_exchange_dns_listen_and_tailscale_outbound_per_ge
                 })
                 .to_string();
                 bridge.emit_netmap(&digest);
-                sc.fetch_add(1, Ordering::SeqCst);
                 Ok(node)
             })
         })
     };
 
     let dir = tempfile::tempdir().unwrap();
-    let cfg_for = |state_dir: &str| {
+    let cfg_for = |state_dir: &str, listen_port: u16| {
         format!(
-            "dns:\n  enable: true\n  listen: 127.0.0.1:{dns_listen_port}\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
+            "dns:\n  enable: true\n  listen: 127.0.0.1:{listen_port}\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
              mesh:\n  tailscale:\n    enable: true\n    state-dir: {state_dir}\n\
              rules:\n  - MATCH,DIRECT\n"
         )
     };
-    std::fs::write(dir.path().join("config.yaml"), cfg_for("ts-a")).unwrap();
-    let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
-    engine.setup(setup_request()).await.unwrap();
-    engine.start_listeners().await;
-
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while started_count.load(Ordering::SeqCst) < 1 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    let (engine, dns_listen_port) = 'bind: {
+        for _ in 0..8 {
+            let port = free_udp_and_tcp_port();
+            std::fs::write(dir.path().join("config.yaml"), cfg_for("ts-a", port)).unwrap();
+            let candidate = engine_with_mesh_starter(quiet_config(), starter.clone());
+            candidate.init(dir.path().to_str().unwrap(), 0).unwrap();
+            candidate.setup(setup_request()).await.unwrap();
+            candidate.start_listeners().await;
+            if candidate.dns_server.lock().await.is_some() {
+                break 'bind (candidate, port);
+            }
+            let addr_in_use = candidate.faults.list().iter().any(|f| {
+                f.service == crate::faults::Service::Dns && f.kind == std::io::ErrorKind::AddrInUse
+            });
+            assert!(
+                addr_in_use,
+                "dns.listen failed to bind for a non-AddrInUse reason: {:?}",
+                candidate.faults.list()
+            );
+            candidate.shutdown().await;
         }
-    })
-    .await
-    .expect("node A did not start");
+        panic!("dns.listen hit AddrInUse on 8 consecutive free UDP+TCP ports");
+    };
+    let dns_listen_addr: std::net::SocketAddr = (Ipv4Addr::LOCALHOST, dns_listen_port).into();
+
+    let wait_node_ready = |expected_peer: Ipv4Addr| {
+        let engine = engine.clone();
+        async move {
+            let mut watch = engine.shared.mesh.watch();
+            let peer_ip = IpAddr::V4(expected_peer);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let _ = watch.borrow_and_update();
+                    let snap = engine.shared.mesh.snapshot();
+                    if snap.digest.running()
+                        && snap.digest.dns.forward.iter().any(|s| s == "corp.example")
+                        && snap.digest.peers.iter().any(|p| p.addrs.contains(&peer_ip))
+                    {
+                        break;
+                    }
+                    watch
+                        .changed()
+                        .await
+                        .expect("mesh watch closed before netmap became ready");
+                }
+            })
+            .await
+            .expect("mesh generation did not publish running netmap");
+        }
+    };
+
+    wait_node_ready(Ipv4Addr::new(100, 64, 10, 1)).await;
 
     // Before reload: dns.listen and TAILSCALE outbound both hit Node A only.
     assert_eq!(
@@ -1042,15 +1078,13 @@ async fn live_reload_binds_dns_exchange_dns_listen_and_tailscale_outbound_per_ge
     assert_eq!(packets_b.load(Ordering::SeqCst), 0);
 
     // Live reload A -> B on the same dns.listen port and same claimed suffix corp.example.
-    std::fs::write(dir.path().join("config.yaml"), cfg_for("ts-b")).unwrap();
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        cfg_for("ts-b", dns_listen_port),
+    )
+    .unwrap();
     engine.setup(setup_request()).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while started_count.load(Ordering::SeqCst) < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("node B did not start after reload");
+    wait_node_ready(Ipv4Addr::new(100, 64, 20, 2)).await;
 
     // After reload: dns.listen serves Node B's sentinel IP.
     assert_eq!(
@@ -4341,4 +4375,122 @@ async fn waited_handover_name_withdrawn_on_confirm_fails_without_profile_dns_or_
     engine.shutdown().await;
     up_srv.abort();
     fb_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_mesh_candidate_is_refused_before_the_commit_has_any_effect() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        "mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-a\nrules:\n  - MATCH,DIRECT\n",
+    )
+    .unwrap();
+    let engine = Engine::new(quiet_config());
+    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    let runtime = engine.runtime().unwrap();
+    let seq = *engine.intent.lock().await;
+    let index = dir.path().join("mitm/module-resources.json");
+    let index_bytes = std::fs::read(&index).ok();
+    let slot_epoch = engine.watchdog.slot_epoch();
+    let url = "https://stale-mesh.test/m.js";
+    std::fs::create_dir_all(dir.path().join("mitm/resources")).unwrap();
+    std::fs::write(dir.path().join("mitm/resources/m.js"), "$done({});").unwrap();
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        format!("mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-a\nmitm:\n  enable: true\n  modules:\n    - name: m\n      adopt-resources:\n        '{url}': m.js\n      text: \"[Script]\\nM = type=generic, script-path={url}\\n\"\nrules:\n  - MATCH,DIRECT\n"),
+    )
+    .unwrap();
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (go_tx, go_rx) = tokio::sync::oneshot::channel();
+    *lock(&engine.test_hooks.before_commit) = Some((entered_tx, go_rx));
+    let setup = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.setup(setup_request()).await }
+    });
+    entered_rx.await.unwrap();
+    assert_eq!(
+        engine
+            .shared
+            .mesh
+            .reconcile(concord_mesh::ReconcileGoal::Clear)
+            .await,
+        concord_mesh::ReconcileOutcome::Applied,
+        "a mesh commit behind the setup's back makes its staged candidate stale"
+    );
+    go_tx.send(()).unwrap();
+
+    let err = tokio::time::timeout(Duration::from_secs(5), setup)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect_err("a stale mesh candidate refuses the whole commit");
+    assert!(err.to_string().contains("stale"), "unexpected error: {err}");
+    assert_eq!(*engine.intent.lock().await, seq, "nothing was published");
+    assert!(
+        Arc::ptr_eq(&engine.runtime().unwrap(), &runtime),
+        "the runtime in force is untouched"
+    );
+    assert_eq!(
+        std::fs::read(&index).ok(),
+        index_bytes,
+        "the module's resources were not persisted"
+    );
+    assert_eq!(
+        engine.watchdog.slot_epoch(),
+        slot_epoch,
+        "the watchdog slot is untouched"
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_faults_name_a_mesh_node_that_failed_until_a_config_without_it() {
+    let starter: concord_mesh::test_support::TestNodeStarter =
+        Arc::new(|_, _, _| Box::pin(async { Err(std::io::Error::other("no tailnet here")) }));
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("ts")).unwrap();
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        "mixed-port: 0\nmesh:\n  tailscale:\n    enable: true\n    state-dir: ts\nrules:\n  - MATCH,DIRECT\n",
+    )
+    .unwrap();
+    let engine = engine_with_mesh_starter(quiet_config(), starter);
+    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    engine.start_listeners().await;
+    let mesh = |engine: &Engine| {
+        engine
+            .faults()
+            .into_iter()
+            .find(|fault| fault.service == crate::faults::Service::Mesh)
+    };
+    let fault = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut changes = engine.shared.mesh.watch();
+        loop {
+            if let Some(fault) = mesh(&engine) {
+                break fault;
+            }
+            if changes.changed().await.is_err() {
+                changes = engine.shared.mesh.watch();
+            }
+        }
+    })
+    .await
+    .expect("the faults never named the failed mesh node");
+    assert!(
+        fault.message.contains("no tailnet here"),
+        "{}",
+        fault.message
+    );
+
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        "mixed-port: 0\nrules:\n  - MATCH,DIRECT\n",
+    )
+    .unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    assert!(mesh(&engine).is_none(), "the failure outlived its node");
+    engine.shutdown().await;
 }

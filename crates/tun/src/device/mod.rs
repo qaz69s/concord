@@ -37,6 +37,14 @@ pub trait Device: Send + Sync + 'static {
 
     fn poll_send(&self, cx: &mut Context<'_>, packet: &[u8]) -> Poll<io::Result<usize>>;
 
+    /// Whether the driver can bound waiting after a real refusal of queued plain TCP data.
+    const TCP_WRITE_RETRY: bool = false;
+
+    /// Attempts one queued TCP data write immediately when `TCP_WRITE_RETRY` is enabled.
+    fn poll_try_send_tcp(&self, cx: &mut Context<'_>, packet: &[u8]) -> Poll<io::Result<usize>> {
+        self.poll_send(cx, packet)
+    }
+
     /// Where a received packet starts in its slot; the lengths reported exclude it.
     fn rx_offset(&self) -> usize {
         0
@@ -124,6 +132,7 @@ pub trait Device: Send + Sync + 'static {
     }
 
     /// How many leading `packets` the call consumed, sent or counted in `failed`.
+    /// Zero retains the batch for a later attempt.
     fn poll_send_batch(
         &self,
         cx: &mut Context<'_>,
@@ -371,4 +380,32 @@ impl TunDevice {
     pub fn index(&self) -> Option<u32> {
         self.index
     }
+
+    /// Keeps the interface after the stack closes its descriptor; sing-tun closes the device
+    /// last (`tun_linux.go:427-440`).
+    #[cfg(unix)]
+    pub(crate) fn keeper(&self) -> io::Result<Keeper> {
+        use std::os::fd::{AsRawFd, BorrowedFd};
+
+        #[allow(
+            unsafe_code,
+            reason = "tun-rs exposes the descriptor only as a raw one"
+        )]
+        // SAFETY: the descriptor stays open while `self` is borrowed.
+        let fd = unsafe { BorrowedFd::borrow_raw(self.inner.as_raw_fd()) };
+        Ok(Keeper {
+            _held: Some(Box::new(fd.try_clone_to_owned()?)),
+        })
+    }
+
+    /// The adapter closes with the stack, before the firewall session (`tun_windows.go:685-687`).
+    #[cfg(not(unix))]
+    pub(crate) fn keeper(&self) -> io::Result<Keeper> {
+        Ok(Keeper::default())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Keeper {
+    pub(crate) _held: Option<Box<dyn Send + Sync>>,
 }

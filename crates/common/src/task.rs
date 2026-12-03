@@ -10,19 +10,20 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
 use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
-/// Guarantees the parent tracker token drops strictly BEFORE the child scope token on completion,
-/// cancellation, panic, or pre-poll drop (Rust drops struct fields in declaration order).
+/// Guarantees the parent tracker token drops strictly BEFORE outer and inner child scope
+/// tokens on completion, cancellation, panic, or pre-poll drop (Rust drops struct fields in
+/// declaration order and `Vec` elements front-to-back).
 struct ScopedTokens {
     _parent: TaskTrackerToken,
-    _scope: Option<TaskTrackerToken>,
+    _scopes: Vec<TaskTrackerToken>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Tasks {
     tracker: TaskTracker,
-    scope: Option<TaskTracker>,
+    scopes: Vec<TaskTracker>,
     stop: CancellationToken,
-    handle: Option<Handle>,
+    handle: Handle,
 }
 
 impl std::fmt::Debug for Tasks {
@@ -38,9 +39,9 @@ impl Tasks {
     pub fn new(tracker: TaskTracker, stop: CancellationToken, handle: Handle) -> Self {
         Tasks {
             tracker,
-            scope: None,
+            scopes: Vec::new(),
             stop,
-            handle: Some(handle),
+            handle,
         }
     }
 
@@ -53,20 +54,21 @@ impl Tasks {
     pub fn with_stop(&self, stop: CancellationToken) -> Self {
         Tasks {
             tracker: self.tracker.clone(),
-            scope: self.scope.clone(),
+            scopes: self.scopes.clone(),
             stop,
             handle: self.handle.clone(),
         }
     }
 
-    /// Creates a child `Tasks` watching `stop` whose tasks are tracked by BOTH the parent
-    /// `TaskTracker` and the returned per-scope `TaskTracker`. Every spawned task releases its
-    /// parent tracker token strictly before releasing its child scope token.
+    /// Creates a child `Tasks` watching `stop` whose tasks are tracked by the parent
+    /// `TaskTracker`, any existing outer child scopes, and the returned per-scope `TaskTracker`.
     pub fn child_scope(&self, stop: CancellationToken) -> (Self, TaskTracker) {
         let scope = TaskTracker::new();
+        let mut scopes = self.scopes.clone();
+        scopes.push(scope.clone());
         let child = Tasks {
             tracker: self.tracker.clone(),
-            scope: Some(scope.clone()),
+            scopes,
             stop,
             handle: self.handle.clone(),
         };
@@ -76,41 +78,38 @@ impl Tasks {
     fn tokens(&self) -> ScopedTokens {
         ScopedTokens {
             _parent: self.tracker.token(),
-            _scope: self.scope.as_ref().map(TaskTracker::token),
+            _scopes: self.scopes.iter().map(TaskTracker::token).collect(),
         }
     }
 
     /// Enters the runtime the tasks run on, for building what needs one (a socket taken from
     /// std) where the caller may be off it.
-    pub fn enter(&self) -> Option<EnterGuard<'_>> {
-        self.handle.as_ref().map(Handle::enter)
+    pub fn enter(&self) -> EnterGuard<'_> {
+        self.handle.enter()
     }
 
     /// Runs `work` on the blocking pool, tracked like the rest. The stop cannot cancel it, so a
-    /// long one holds shutdown up to its grace. Panics outside a runtime.
+    /// long one holds shutdown up to its grace.
     pub fn spawn_blocking<F, R>(&self, work: F) -> JoinHandle<R>
     where
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
-        let handle = self.handle();
         let tokens = self.tokens();
-        handle.spawn_blocking(move || {
+        self.handle.spawn_blocking(move || {
             let _tokens = tokens;
             work()
         })
     }
 
-    /// Runs `task` until it ends or the owner stops. Panics outside a runtime, like
-    /// `tokio::spawn`.
+    /// Runs `task` until it ends or the owner stops.
     pub fn spawn<F>(&self, task: F) -> JoinHandle<()>
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let handle = self.handle();
         let tokens = self.tokens();
         let fut = self.until_stopped(task);
-        handle.spawn(async move {
+        self.handle.spawn(async move {
             let _tokens = tokens;
             fut.await;
         })
@@ -122,49 +121,46 @@ impl Tasks {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let handle = self.handle();
         let stop = self.stop.clone();
         let tokens = self.tokens();
-        handle.spawn(async move {
+        self.handle.spawn(async move {
             let _tokens = tokens;
             stop.run_until_cancelled_owned(task).await
         })
     }
 
-    /// A teardown nothing waits for, started where there may be no runtime (a `Drop`); without
-    /// one it is skipped and this returns false. It ends when the owner stops, like `spawn`.
+    /// A teardown nothing waits for, started on the owner's runtime even from a `Drop` off it.
+    /// Ends when the owner stops, like `spawn`.
     pub fn spawn_detached<F>(&self, task: F) -> bool
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let Some(handle) = self.runtime() else {
-            return false;
-        };
-        let tokens = self.tokens();
-        let fut = self.until_stopped(task);
-        handle.spawn(async move {
-            let _tokens = tokens;
-            fut.await;
-        });
+        drop(self.spawn(task));
         true
     }
 
-    /// Runs `task` to its end even after the owner stops, or skips it and returns false without a
-    /// runtime. Only for a task something else bounds: a QUIC connection draining after its close,
-    /// a device that aborts and joins its own tasks, a flow the connection table closes.
+    /// Runs `task` to its end even after the owner stops, on the owner's runtime. Only for a
+    /// task something else bounds: a QUIC connection draining after its close, a device that
+    /// aborts and joins its own tasks, a flow the connection table closes.
     pub fn spawn_to_end<F>(&self, task: F) -> bool
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let Some(handle) = self.runtime() else {
-            return false;
-        };
-        let tokens = self.tokens();
-        handle.spawn(async move {
-            let _tokens = tokens;
-            task.await;
-        });
+        drop(self.spawn_to_end_join(task));
         true
+    }
+
+    /// Like `spawn_to_end`, with a handle for a caller that needs the result.
+    pub fn spawn_to_end_join<F>(&self, task: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let tokens = self.tokens();
+        self.handle.spawn(async move {
+            let _tokens = tokens;
+            task.await
+        })
     }
 
     /// Spawns a task on this runtime handle without registering it on `self.tracker`, for
@@ -174,7 +170,7 @@ impl Tasks {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        self.handle().spawn(task)
+        self.handle.spawn(task)
     }
 
     /// Runs blocking work on this runtime's blocking pool without registering it on `self.tracker`,
@@ -184,7 +180,7 @@ impl Tasks {
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
-        self.handle().spawn_blocking(work)
+        self.handle.spawn_blocking(work)
     }
 
     /// Returns whether the calling thread is currently running on a `current_thread` Tokio runtime.
@@ -204,11 +200,11 @@ impl Tasks {
         F::Output: Send,
     {
         match Handle::try_current() {
-            Err(_) => self.handle().block_on(future),
+            Err(_) => self.handle.block_on(future),
             Ok(current)
                 if current.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
             {
-                tokio::task::block_in_place(|| self.handle().block_on(future))
+                tokio::task::block_in_place(|| self.handle.block_on(future))
             }
             Ok(_) => panic!(
                 "Tasks::block_on cannot run on a current_thread runtime; use an async entry point"
@@ -222,14 +218,6 @@ impl Tasks {
 
     pub fn child_token(&self) -> CancellationToken {
         self.stop.child_token()
-    }
-
-    fn runtime(&self) -> Option<Handle> {
-        self.handle.clone().or_else(|| Handle::try_current().ok())
-    }
-
-    fn handle(&self) -> Handle {
-        self.runtime().unwrap_or_else(Handle::current)
     }
 
     fn until_stopped<F>(&self, task: F) -> impl Future<Output = ()> + Send + 'static
@@ -323,12 +311,21 @@ mod tests {
         assert!(ended.load(Ordering::SeqCst));
     }
 
-    #[test]
-    fn a_detached_teardown_without_a_runtime_is_skipped() {
-        let tasks = Tasks::default();
-        tasks.spawn_detached(async {});
-        tasks.spawn_to_end(async {});
-        assert!(tasks.tracker.is_empty());
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawn_to_end_runs_from_drop_outside_runtime_on_owner_handle() {
+        let (tasks, tracker, _stop) = tasks();
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_bg = ran.clone();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                assert!(tasks.spawn_to_end(async move {
+                    ran_bg.store(true, Ordering::SeqCst);
+                }));
+            });
+        });
+        tracker.close();
+        tracker.wait().await;
+        assert!(ran.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
@@ -348,5 +345,24 @@ mod tests {
         .await;
         assert_eq!(out, None);
         assert_eq!(polls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn nested_child_scope_preserves_outer_scope_registration() {
+        let (root, parent_tracker, _stop) = tasks();
+        let (outer, outer_scope) = root.child_scope(root.child_token());
+        let (inner, inner_scope) = outer.child_scope(outer.child_token());
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        inner.spawn(async move {
+            let _ = rx.await;
+        });
+        assert_eq!(parent_tracker.len(), 1);
+        assert_eq!(outer_scope.len(), 1);
+        assert_eq!(inner_scope.len(), 1);
+        tx.send(()).unwrap();
+        inner_scope.close();
+        inner_scope.wait().await;
+        assert!(outer_scope.is_empty());
+        assert!(parent_tracker.is_empty());
     }
 }

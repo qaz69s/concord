@@ -32,7 +32,7 @@ use super::mux::{Mux, MuxServe};
 use super::{ServerError, bounded, flows, obfs_mode, user};
 use crate::ss::crypto::{SsKey, parse_method};
 use crate::ss::udp::wire::{
-    self as udp, Cipher2022, EcbKey, Open2022, PacketIds, Scheme, ServerSeal2022,
+    self as udp, Cipher2022, EcbKey, Header2022, Open2022, PacketIds, Scheme, ServerSeal2022,
 };
 use crate::ss::window::SlidingWindow;
 use crate::util::{invalid_data, lock};
@@ -264,12 +264,16 @@ fn from_ss(addr: SsAddress) -> Address {
 
 impl StreamService for Ss {
     fn serve(self: Arc<Self>, stream: TcpStream, peer: Peer, cx: Arc<InboundCx>) -> ServeFuture {
-        let mux = Mux::over(&self.mux, &stream);
+        let mux = self.mux(&stream);
         Box::pin(self.serve_stream(Box::new(stream), None, peer, cx, mux))
     }
 }
 
 impl Ss {
+    fn mux(&self, stream: &TcpStream) -> Mux {
+        Mux::sing_mux_uot(self.mux.clone()).with_socket(stream)
+    }
+
     /// A request's own user wins over `signed` (`listener/sing_shadowsocks/server.go:320-330`).
     async fn serve_stream(
         self: Arc<Self>,
@@ -296,7 +300,7 @@ pub(super) struct Shadowed(pub(super) AuthFront, pub(super) Arc<Ss>);
 impl StreamService for Shadowed {
     fn serve(self: Arc<Self>, stream: TcpStream, peer: Peer, cx: Arc<InboundCx>) -> ServeFuture {
         let ss = self.1.clone();
-        let mux = Mux::over(&ss.mux, &stream);
+        let mux = ss.mux(&stream);
         self.0
             .serve(stream, peer.src, cx, move |stream, signed, cx| {
                 ss.serve_stream(stream, signed, peer, cx, mux)
@@ -468,14 +472,11 @@ fn normalize_dst(dst: Address) -> Address {
 
 impl DatagramSeal for Session {
     fn seal(&self, payload: &[u8], from: &Address) -> io::Result<PacketBuf> {
-        let packet = udp::next_packet_id(&self.packet_id, true)?;
         let seal = ServerSeal2022 {
             scheme: self.scheme,
             tag: self.tag,
-            ids: PacketIds {
-                session: self.server_session_id,
-                packet,
-            },
+            server_session_id: self.server_session_id,
+            packet_id: &self.packet_id,
             client_session_id: self.client_session_id,
             cipher: &self.server_cipher,
             header_ecb: self.server_ecb.as_ref(),
@@ -536,8 +537,7 @@ impl SsDatagrams {
                     ecb: ecb.as_ref(),
                     chacha: chacha.as_deref(),
                     now,
-                    expected_type: udp::TYPE_CLIENT,
-                    expected_client_session: None,
+                    expected: Header2022::Client,
                 };
                 let opened = udp::open_2022_packet(
                     &params,
@@ -556,8 +556,7 @@ impl SsDatagrams {
                     ecb: Some(ecb),
                     chacha: None,
                     now,
-                    expected_type: udp::TYPE_CLIENT,
-                    expected_client_session: None,
+                    expected: Header2022::Client,
                 };
                 let mut opened = udp::open_2022_packet(
                     &params,

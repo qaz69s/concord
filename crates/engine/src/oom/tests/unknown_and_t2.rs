@@ -28,7 +28,7 @@ async fn update_unknown_preserves_available_cancels_pending_start_and_dedups_uns
     src.set_support(AvailableSupport::Unknown);
     fx.engine
         .update(UpdateRequest {
-            log_level: Some("warning".into()),
+            log_level: Some(concord_common::LogLevel::Warning),
             ..Default::default()
         })
         .await
@@ -66,7 +66,7 @@ async fn update_unknown_preserves_available_cancels_pending_start_and_dedups_uns
 
     let (mid_tx, mid_rx) = std::sync::mpsc::channel();
     let (mid_res_tx, mid_res_rx) = std::sync::mpsc::channel();
-    *lock(&fx.engine.test_hooks.mid_init) = Some((mid_tx, mid_res_rx));
+    *lock(&fx.engine.test_hooks.init_before_config) = Some((mid_tx, mid_res_rx));
     let reinit = tokio::spawn({
         let e = fx.engine.clone();
         let h = home_dir.clone();
@@ -127,7 +127,7 @@ async fn update_unknown_preserves_available_cancels_pending_start_and_dedups_uns
     assert!(fx.engine.watchdog_config().is_none());
     fx.engine
         .update(UpdateRequest {
-            log_level: Some("info".into()),
+            log_level: Some(concord_common::LogLevel::Info),
             ..Default::default()
         })
         .await
@@ -158,7 +158,7 @@ async fn update_unknown_preserves_available_cancels_pending_start_and_dedups_uns
     let (m2_res_tx, m2_res_rx) = std::sync::mpsc::channel();
     let (pr_tx, pr_rx) = std::sync::mpsc::channel();
     let (pr_res_tx, pr_res_rx) = std::sync::mpsc::channel();
-    *lock(&fx.engine.test_hooks.mid_init) = Some((m2_tx, m2_res_rx));
+    *lock(&fx.engine.test_hooks.init_before_config) = Some((m2_tx, m2_res_rx));
     *lock(&fx.engine.test_hooks.before_resync) = Some((pr_tx, pr_res_rx));
     let reinit2 = tokio::spawn({
         let e = fx.engine.clone();
@@ -185,7 +185,7 @@ async fn update_unknown_preserves_available_cancels_pending_start_and_dedups_uns
     assert_eq!(src.probes.load(Ordering::Relaxed), probes_before_b + 1);
     fx.engine
         .update(UpdateRequest {
-            log_level: Some("debug".into()),
+            log_level: Some(concord_common::LogLevel::Debug),
             ..Default::default()
         })
         .await
@@ -230,7 +230,7 @@ async fn update_unknown_preserves_available_cancels_pending_start_and_dedups_uns
     // Opposite order: resync wins first (commits B), then update(A) commits new generation.
     let (m3_tx, m3_rx) = std::sync::mpsc::channel();
     let (m3_res_tx, m3_res_rx) = std::sync::mpsc::channel();
-    *lock(&fx.engine.test_hooks.mid_init) = Some((m3_tx, m3_res_rx));
+    *lock(&fx.engine.test_hooks.init_before_config) = Some((m3_tx, m3_res_rx));
     let reinit3 = tokio::spawn({
         let e = fx.engine.clone();
         let h = home_dir.clone();
@@ -382,7 +382,7 @@ async fn t2a_consecutive_reload_keeps_proven_over_uncommissioned_b_and_dedups_b(
 
     let (mid_tx, mid_rx) = std::sync::mpsc::channel();
     let (mid_res_tx, mid_res_rx) = std::sync::mpsc::channel();
-    *lock(&fx.engine.test_hooks.mid_init) = Some((mid_tx, mid_res_rx));
+    *lock(&fx.engine.test_hooks.init_before_config) = Some((mid_tx, mid_res_rx));
     let reinit = tokio::spawn({
         let e = fx.engine.clone();
         let h = home_dir.clone();
@@ -420,7 +420,7 @@ async fn t2a_consecutive_reload_keeps_proven_over_uncommissioned_b_and_dedups_b(
     assert_eq!(src.probes.load(Ordering::Relaxed), probes_after_b);
     fx.engine
         .update(UpdateRequest {
-            log_level: Some("debug".into()),
+            log_level: Some(concord_common::LogLevel::Debug),
             ..Default::default()
         })
         .await
@@ -486,7 +486,7 @@ async fn t2b_staged_unsupported_b_dedups_and_preserves_proven_across_setup_and_u
 
     let (mid_tx, mid_rx) = std::sync::mpsc::channel();
     let (mid_res_tx, mid_res_rx) = std::sync::mpsc::channel();
-    *lock(&fx.engine.test_hooks.mid_init) = Some((mid_tx, mid_res_rx));
+    *lock(&fx.engine.test_hooks.init_before_config) = Some((mid_tx, mid_res_rx));
     let reinit = tokio::spawn({
         let e = fx.engine.clone();
         let h = home_dir.clone();
@@ -524,7 +524,7 @@ async fn t2b_staged_unsupported_b_dedups_and_preserves_proven_across_setup_and_u
     assert_eq!(src.probes.load(Ordering::Relaxed), probes_before_b + 1);
     fx.engine
         .update(UpdateRequest {
-            log_level: Some("warning".into()),
+            log_level: Some(concord_common::LogLevel::Warning),
             ..Default::default()
         })
         .await
@@ -591,7 +591,7 @@ async fn t2c_deferred_update_preserves_proven_and_pending_start_dedups_repeat_b(
     // (i) PendingClear { proven: Some(A) } -> ordinary update(Unsupported B) -> update(Unknown C) -> A.
     let (mid_tx, mid_rx) = std::sync::mpsc::channel();
     let (mid_res_tx, mid_res_rx) = std::sync::mpsc::channel();
-    *lock(&fx.engine.test_hooks.mid_init) = Some((mid_tx, mid_res_rx));
+    *lock(&fx.engine.test_hooks.init_before_config) = Some((mid_tx, mid_res_rx));
     let reinit = tokio::spawn({
         let e = fx.engine.clone();
         let h = home_dir.clone();
@@ -660,7 +660,7 @@ async fn t2c_deferred_update_preserves_proven_and_pending_start_dedups_repeat_b(
 
     let (mid2_tx, mid2_rx) = std::sync::mpsc::channel();
     let (mid2_res_tx, mid2_res_rx) = std::sync::mpsc::channel();
-    *lock(&fx.engine.test_hooks.mid_init) = Some((mid2_tx, mid2_res_rx));
+    *lock(&fx.engine.test_hooks.init_before_config) = Some((mid2_tx, mid2_res_rx));
     let reinit2 = tokio::spawn({
         let e = fx.engine.clone();
         let h = home_dir.clone();
@@ -697,7 +697,7 @@ async fn t2c_deferred_update_preserves_proven_and_pending_start_dedups_repeat_b(
     assert_eq!(src.probes.load(Ordering::Relaxed), probes_before_ps + 1);
     fx.engine
         .update(UpdateRequest {
-            log_level: Some("info".into()),
+            log_level: Some(concord_common::LogLevel::Info),
             ..Default::default()
         })
         .await

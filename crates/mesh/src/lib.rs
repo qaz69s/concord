@@ -3,11 +3,13 @@
 
 mod attempt;
 mod claims;
+mod control;
 pub mod digest;
 mod inbox;
 #[cfg(test)]
 #[path = "tests/alloc.rs"]
 mod inline_alloc;
+mod inline_gate;
 mod launch;
 mod outbound;
 mod receipts;
@@ -26,6 +28,9 @@ mod via;
 
 pub use claims::{Claims, LeftOut};
 pub use remembered::{SUFFIXES_FILE, StateFile};
-pub use service::{Mesh, ReconcileGoal, ReconcileOutcome, Staged, StagedToken, TailscaleSpec};
+pub use service::{
+    Committed, Mesh, MeshPlan, ReconcileGoal, ReconcileOutcome, Staged, StagedToken, Stale,
+    TailscaleSpec,
+};
 pub use slot::{StagedGuard, TailnetSlot};
 pub use tailnet::Snapshot;
